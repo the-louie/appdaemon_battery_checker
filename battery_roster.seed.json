@@ -1,6 +1,6 @@
 {
   "absent": {
-    "sensor.datorrummet_batteri": {
+    "sensor.v1_aronsrum_temp_batteri": {
       "kind": "unavailable",
       "name": "Datorrummet  Batteri",
       "since": 1730320271.0
@@ -75,7 +75,7 @@
       "name": "Vind banjo Batteri",
       "since": 1753231453.0
     },
-    "sensor.v2_vind_pojkarna_temp_batteri": {
+    "sensor.v2_vindarthur_temp_batteri": {
       "kind": "unavailable",
       "name": "Vind pojkarna temp Batteri",
       "since": 1758372354.0
@@ -94,7 +94,7 @@
     "sensor.brandvarnare_korridoren_batteri": 1788515175.294,
     "sensor.brandvarnare_tvattstuga_batteri": 1788515175.294,
     "sensor.brandvarnare_vr_batteri": 1788515175.294,
-    "sensor.datorrummet_batteri": 1730320271.0,
+    "sensor.v1_aronsrum_temp_batteri": 1730320271.0,
     "sensor.entredorr_batteri": 1788515175.294,
     "sensor.hallen_batteri": 1786178012.0,
     "sensor.kallardorren_batteri": 1788515175.294,
@@ -132,7 +132,7 @@
     "sensor.v1_koket_temp_bat": 1788515175.294,
     "sensor.v2_vind_anders_temp_batteri": 1767062043.0,
     "sensor.v2_vind_banjo_batteri_2": 1753231453.0,
-    "sensor.v2_vind_pojkarna_temp_batteri": 1758372354.0,
+    "sensor.v2_vindarthur_temp_batteri": 1758372354.0,
     "sensor.varmelarm_lgh_koket_batteri": 1788515175.294,
     "sensor.verkstaden_v0_verkstad_eye_battery_level": 1788515175.294,
     "sensor.vindsvaning_batteri": 1788515175.294,
