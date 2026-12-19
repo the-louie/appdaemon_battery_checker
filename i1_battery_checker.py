@@ -37,6 +37,7 @@ NOT_REPORTING = ha_states.HA_UNAVAILABLE_STATES
 # the two need different actions from a human.
 ABSENT_UNAVAILABLE = "unavailable"  # still registered, not answering
 ABSENT_GONE = "gone"                # no longer in Home Assistant at all
+STARTUP_CHECK_DELAY_S = 600  # first check after start; see initialize()
 
 
 @dataclass
@@ -144,6 +145,11 @@ class BatteryCheck(hass.Hass):
         self.low_battery_threshold = self.args.get("low_battery_threshold", 20)
         self.critical_battery_threshold = self.args.get("critical_battery_threshold", 10)
         self.check_time = self.args.get("check_time", "18:15:00")
+        self.startup_check_delay = self.args.get("startup_check_delay", STARTUP_CHECK_DELAY_S)
+        if isinstance(self.startup_check_delay, bool) or not isinstance(self.startup_check_delay, int) \
+                or self.startup_check_delay < 0:
+            raise ValueError(f"startup_check_delay must be whole seconds >= 0, "
+                             f"got {self.startup_check_delay!r}")
         self.timezone_str = self.args.get("timezone", "Europe/Stockholm")
 
         # Android companion-app delivery settings. The default HA notification channel
@@ -231,8 +237,16 @@ class BatteryCheck(hass.Hass):
         # Register event listener for notification actions
         self.listen_event(self.phone_action, "mobile_app_notification_action")
 
-        # Run initial battery check on startup
-        await self.daily_battery_check()
+        # Run the first check a while after start, not at once. At a Home
+        # Assistant restart AppDaemon starts its apps about two minutes after HA
+        # does, before slow integrations (the Huawei Modbus battery, a template
+        # sensor) have their first value, so a check at start reported the same
+        # two devices as STOPPED REPORTING at every HA restart (12-11, 12-13,
+        # 12-15, 12-18; never at an AppDaemon-only restart). 0 = at once.
+        if self.startup_check_delay:
+            self.run_in(self.daily_battery_check, self.startup_check_delay)
+        else:
+            await self.daily_battery_check()
 
     def _validate_configuration(self) -> None:
         """Validate the configuration and log warnings for missing or invalid settings."""

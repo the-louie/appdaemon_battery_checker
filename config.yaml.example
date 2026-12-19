@@ -20,6 +20,9 @@ check_all_batteries:
 
   # Optional: Change the daily check time (default: 18:15)
   # check_time: "18:15:00"
+  # First check this many seconds after start, so devices that are slow to
+  # return after a Home Assistant restart are not reported as silent. 0 = at once.
+  # startup_check_delay: 600
 
   # Optional: Timezone for scheduling (default: Europe/Stockholm)
   # timezone: "Europe/Stockholm"
