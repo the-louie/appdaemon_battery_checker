@@ -39,6 +39,7 @@ ABSENT_UNAVAILABLE = "unavailable"  # still registered, not answering
 ABSENT_GONE = "gone"                # no longer in Home Assistant at all
 FAULTS_ENTITY = "irisone.faults_battery"
 FAULTS_EVERY_S = 1800
+RESEND_AFTER_S = 20 * 3600  # a start sends the battery message only when none has gone out for this long
 MAX_EPOCH = 1e11  # year 5138: a saved time beyond it is damaged and can not be written as a date
 SILENT_FOR_S = 3600  # shorter than this is a restart or a hiccup, not on the page
 NOT_A_LEVEL = ("charging_status", "recharge", "power")
@@ -132,6 +133,8 @@ class BatteryCheck(hass.Hass):
         check_time: Time for daily battery check (default: "18:15:00")
         timezone: Timezone for scheduling (default: "Europe/Stockholm")
     """
+
+    last_sent = 0.0  # when the battery message last went out, epoch; kept in the roster file
 
     async def initialize(self) -> None:
         """Initialize the battery checker application."""
@@ -256,9 +259,9 @@ class BatteryCheck(hass.Hass):
         # two devices as STOPPED REPORTING at every HA restart (12-11, 12-13,
         # 12-15, 12-18; never at an AppDaemon-only restart). 0 = at once.
         if self.startup_check_delay:
-            self.run_in(self.daily_battery_check, self.startup_check_delay)
+            self.run_in(self.check_after_start, self.startup_check_delay)
         else:
-            await self.daily_battery_check()
+            await self.check_after_start()
 
     def _validate_configuration(self) -> None:
         """Validate the configuration and log warnings for missing or invalid settings."""
@@ -283,6 +286,14 @@ class BatteryCheck(hass.Hass):
         Args:
             kwargs: Optional keyword arguments passed by the scheduler
         """
+        await self._check_batteries()
+
+    async def check_after_start(self, kwargs: Optional[Dict[str, Any]] = None) -> None:
+        """The same check soon after a start. A battery that has just gone silent is told at once,
+        but the battery message is sent only if a daily one was missed."""
+        await self._check_batteries(after_start=True)
+
+    async def _check_batteries(self, after_start: bool = False) -> None:
         self.log("Running daily battery check...")
         states = await self.get_state()
         if not states:
@@ -337,6 +348,11 @@ class BatteryCheck(hass.Hass):
         if self.stale_after_days > 0:
             self._check_stale(present)
 
+        # A time ahead of now is a wrong clock or a damaged file: it doesn't count as sent.
+        if after_start and 0 <= time.time() - self.last_sent < RESEND_AFTER_S:
+            self.log("Battery message already sent within {} h; the next one comes at the daily check".format(
+                RESEND_AFTER_S // 3600))
+            return
         # Send consolidated notifications
         self._send_battery_notifications(critical_devices, low_devices, absent_summary)
 
@@ -820,6 +836,10 @@ class BatteryCheck(hass.Hass):
             return {}, {}
 
         raw = raw or {}
+        try:
+            self.last_sent = float(raw.get("last_sent", 0.0))
+        except (TypeError, ValueError):
+            self.last_sent = 0.0
         absent_raw = raw.get("absent", {})
         healthy_raw = raw.get("seen_healthy", {})
 
@@ -858,6 +878,7 @@ class BatteryCheck(hass.Hass):
                 for eid, r in roster.items()
             },
             "seen_healthy": healthy,
+            "last_sent": self.last_sent,
         }
         tmp = "{}.tmp".format(self.roster_file)
         try:
@@ -1028,6 +1049,9 @@ class BatteryCheck(hass.Hass):
             )
         else:
             self.log(f"Battery notification: {outcome.summary()}; {detail}")
+        if outcome.sent:
+            self.last_sent = time.time()
+            self._save_roster(self.absent_seen, self.seen_healthy)
 
     def _notification_data(self) -> dict:
         """Build the companion-app data block for a notification.
