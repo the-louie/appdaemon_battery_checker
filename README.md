@@ -12,7 +12,7 @@ An AppDaemon script that automatically monitors battery levels of all devices in
   - Critical: ≤10% battery or binary sensors with "islow" (configurable)
   - Low: ≤20% battery or other low battery indicators (configurable)
 - **Daily Scheduling**: Runs automatically at 18:15 daily (configurable)
-- **One message a day**: A restart sends the battery message only when none has gone out for 20 hours; a battery that has just gone silent is always told at once
+- **One message a day**: A restart sends the battery message only when none has gone out for 20 hours; a battery that has gone silent is told also then, once it has been silent for an hour. A restart of Home Assistant makes every sensor silent for a while, so a shorter silence is looked at again an hour later
 - **Cooldown Protection**: Prevents notification spam with configurable cooldown periods
 - **Action Support**: Users can dismiss notifications for 3 days via mobile app actions
 - **A list for a dashboard**: `irisone.faults_battery` has the low and silent batteries right now, written every half hour

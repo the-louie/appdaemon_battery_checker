@@ -45,7 +45,8 @@ FAULTS_EVERY_S = 1800
 IGNORE_DAYS = 3
 RESEND_AFTER_S = 20 * 3600  # a start sends the battery message only when none has gone out for this long
 MAX_EPOCH = 1e11  # year 5138: a saved time beyond it is damaged and can not be written as a date
-SILENT_FOR_S = 3600  # shorter than this is a restart or a hiccup, not on the page
+SILENT_FOR_S = 3600  # shorter than this is a restart or a hiccup: not on the page, and no message
+TELL_AGAIN_S = 6 * 3600  # between the tries to tell about a silent battery when nobody could be told
 NOT_A_LEVEL = ("charging_status", "recharge", "power")
 STARTUP_CHECK_DELAY_S = 600  # first check after start; see initialize()
 
@@ -142,6 +143,8 @@ class BatteryCheck(hass.Hass):
     last_sent = 0.0  # when the battery message last went out, epoch; kept in the roster file
     untold: frozenset = frozenset()  # silent batteries that nobody has been told about yet; kept there too
     ignored: Mapping[str, float] = MappingProxyType({})  # "Ignorera 3d": message -> until when; kept there too
+    _too_new: Mapping[str, "AbsentBattery"] = MappingProxyType({})  # just gone silent; since = the first check that saw it
+    _looks_again = False  # look_again is planned
     _unanswered: tuple = ()  # (outcome, silent batteries in it, the time if it is the battery message)
 
     async def initialize(self) -> None:
@@ -297,15 +300,35 @@ class BatteryCheck(hass.Hass):
         await self._check_batteries()
 
     async def check_after_start(self, kwargs: Optional[Dict[str, Any]] = None) -> None:
-        """The same check soon after a start. A battery that has just gone silent is told at once,
-        but the battery message is sent only if a daily one was missed."""
+        """The same check soon after a start, but the battery message is sent only if a daily one was
+        missed. A battery that has gone silent is told about as at any check."""
         await self._check_batteries(after_start=True)
 
-    async def _check_batteries(self, after_start: bool = False) -> None:
-        self.log("Running daily battery check...")
+    async def look_again(self, kwargs: Optional[Dict[str, Any]] = None) -> None:
+        """Tell about a battery that had just gone silent at the last check, or that nobody could be told
+        about then. The battery message is not sent here, or its time of day would drift."""
+        self._looks_again = False
+        await self._check_batteries(only_silent=True)
+
+    def _plan_another_look(self, wait: int = SILENT_FOR_S) -> None:
+        """After `wait` seconds, or when the quiet hours end."""
+        if self._looks_again or not self.report_absent:
+            return
+        now = datetime.now(self.timezone).timestamp()
+        at = now + wait
+        for _ in range(24):
+            if not self._in_quiet_hours(at):
+                break
+            at += 3600 - at % 3600  # the next full hour
+        self._looks_again = True
+        self.run_in(self.look_again, int(at - now) + 1)
+
+    async def _check_batteries(self, after_start: bool = False, only_silent: bool = False) -> None:
+        self.log("Running battery check...")
         states = await self.get_state()
         if not states:
-            self.log("[BAT014] Home Assistant gave no states; no battery check today", level="WARNING")
+            self.log("[BAT014] Home Assistant gave no states; no battery check now", level="WARNING")
+            self._plan_another_look()
             return
         # The gate's presence read rides on this one full-state fetch: the sync
         # notify path below cannot await get_state() in this async app.
@@ -357,12 +380,18 @@ class BatteryCheck(hass.Hass):
             self._check_stale(present)
 
         # A time ahead of now is a wrong clock or a damaged file: it doesn't count as sent.
-        if after_start and 0 <= time.time() - self.last_sent < RESEND_AFTER_S:
+        if only_silent:
+            self.log("Looked again at the batteries that had just gone silent")
+        elif after_start and 0 <= time.time() - self.last_sent < RESEND_AFTER_S:
             self.log("Battery message already sent within {} h; the next one comes at the daily check".format(
                 RESEND_AFTER_S // 3600))
         else:
             self._send_battery_notifications(critical_devices, low_devices, absent_summary)
         await self._wait_for_answers()
+        if self._too_new or (self.untold and not only_silent):
+            self._plan_another_look()
+        elif self.untold:  # "Ignorera 3d", or an address that refuses: not an error line every hour
+            self._plan_another_look(TELL_AGAIN_S)
 
     async def _wait_for_answers(self) -> None:
         """call_service only starts the sending in an async app, so wait for what Home Assistant says."""
@@ -482,6 +511,21 @@ class BatteryCheck(hass.Hass):
         """
         return ha_states.not_reporting(entity.get("state"))
 
+    def _just_went_silent(self, eid: str, entity: Dict[str, Any], now_epoch: float) -> bool:
+        """True when it has been silent for less than SILENT_FOR_S.
+
+        After a restart of Home Assistant every sensor is silent until its integration has a value,
+        and a slow one needs longer than startup_check_delay: 13 minutes on 2026-12-15. Without a
+        usable time it counts as silent for long, so that no dead battery is hidden. The same goes
+        for one that was silent also at a check an hour ago and has not been heard since: going from
+        unknown to unavailable gives it a new time in Home Assistant.
+        """
+        since = self._parse_ha_timestamp(entity.get("last_changed"))
+        earlier = None if eid in self._spoke else self._too_new.get(eid)
+        if since is None or (earlier and now_epoch - earlier.since >= SILENT_FOR_S):
+            return False
+        return 0 <= now_epoch - since < SILENT_FOR_S
+
     @staticmethod
     def _entity_name(entity: Dict[str, Any], entity_key: str) -> str:
         return (entity.get("attributes") or {}).get("friendly_name") or entity_key
@@ -498,7 +542,8 @@ class BatteryCheck(hass.Hass):
 
         **New** -- absent now, was not absent last run. This is the sudden death
         the whole feature exists for, and it is the only one that gets its own
-        notification.
+        notification. Silent for less than SILENT_FOR_S is not new yet, see
+        _just_went_silent().
 
         **Standing** -- absent now and absent before. Counted, logged in full,
         but folded into one line of the daily message. Seventeen devices that
@@ -518,7 +563,7 @@ class BatteryCheck(hass.Hass):
         # cause (integration removed, device deleted, entity renamed) and a
         # different fix, so it is classified separately.
         gone = {
-            eid: rec for eid, rec in self.absent_seen.items()
+            eid: rec for eid, rec in {**self._too_new, **self.absent_seen}.items()
             if eid not in present and eid not in self.exclude_list
         }
 
@@ -527,6 +572,7 @@ class BatteryCheck(hass.Hass):
         standing: List[AbsentBattery] = []
         suppressed: List[AbsentBattery] = []
         never_spoke: List[str] = []
+        too_new: Dict[str, AbsentBattery] = {}
 
         for eid, entity in sorted(not_reporting.items()):
             prior = self.absent_seen.get(eid)
@@ -535,6 +581,10 @@ class BatteryCheck(hass.Hass):
             # is an unimplemented capability entity, not a battery that died.
             if prior is None and eid not in self.seen_healthy:
                 never_spoke.append(eid)
+                continue
+            if prior is None and self._just_went_silent(eid, entity, now_epoch):
+                first = now_epoch if eid in self._spoke or eid not in self._too_new else self._too_new[eid].since
+                too_new[eid] = AbsentBattery(eid, self._entity_name(entity, eid), ABSENT_UNAVAILABLE, first)
                 continue
             rec = AbsentBattery(
                 entity_id=eid,
@@ -581,7 +631,8 @@ class BatteryCheck(hass.Hass):
                 ),
                 level="ERROR",
             )
-            (new_absent if rec.kind != self.absent_seen[eid].kind else standing).append(rec)
+            prior = self.absent_seen.get(eid)
+            (new_absent if prior is None or prior.kind != rec.kind else standing).append(rec)
 
         # Anything that was absent and is now reporting again.
         returned = [
@@ -624,6 +675,11 @@ class BatteryCheck(hass.Hass):
                     ),
                     level="WARNING",
                 )
+
+        self._too_new = too_new
+        if too_new:
+            self.log("[BAT016] Silent for less than {} min, looking again later: {}".format(
+                SILENT_FOR_S // 60, ", ".join(too_new)))
 
         if never_spoke:
             self.log(
@@ -1113,8 +1169,8 @@ class BatteryCheck(hass.Hass):
             data["ttl"] = 0
         return data
 
-    def _in_quiet_hours(self) -> bool:
-        """True when notifications should be held. Uses AppDaemon's clock."""
+    def _in_quiet_hours(self, at: Optional[float] = None) -> bool:
+        """True when notifications should be held, now or at the epoch time `at`."""
         if not self.quiet_hours:
             return False
         # datetime.now(self.timezone), NOT self.get_now().
@@ -1132,7 +1188,8 @@ class BatteryCheck(hass.Hass):
         # The identical code IS correct in appdaemon_watchdog, which is a sync
         # app. Copying it here without checking is what broke this.
         return policy.in_quiet_hours(
-            datetime.now(self.timezone).hour, self.quiet_start, self.quiet_end
+            (datetime.now(self.timezone) if at is None else datetime.fromtimestamp(at, self.timezone)).hour,
+            self.quiet_start, self.quiet_end
         )
 
     def _notify_persons(self, title: str, message: str, cooldown_key: str = "") -> NotifyOutcome:
