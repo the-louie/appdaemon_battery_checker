@@ -37,6 +37,10 @@ NOT_REPORTING = ha_states.HA_UNAVAILABLE_STATES
 # the two need different actions from a human.
 ABSENT_UNAVAILABLE = "unavailable"  # still registered, not answering
 ABSENT_GONE = "gone"                # no longer in Home Assistant at all
+FAULTS_ENTITY = "irisone.faults_battery"
+FAULTS_EVERY_S = 1800
+SILENT_FOR_S = 3600  # shorter than this is a restart or a hiccup, not on the page
+NOT_A_LEVEL = ("charging_status", "recharge", "power")
 STARTUP_CHECK_DELAY_S = 600  # first check after start; see initialize()
 
 
@@ -234,6 +238,9 @@ class BatteryCheck(hass.Hass):
         # Schedule daily battery check
         self.run_daily(self.daily_battery_check, self.check_time, timezone=self.timezone)
 
+        # The page in Home Assistant (H-115) shows what is wrong now, not at 18:15.
+        self.run_every(self.publish_faults, f"now+{self.startup_check_delay + 60}", FAULTS_EVERY_S)
+
         # Register event listener for notification actions
         self.listen_event(self.phone_action, "mobile_app_notification_action")
 
@@ -323,6 +330,77 @@ class BatteryCheck(hass.Hass):
 
         # Send consolidated notifications
         self._send_battery_notifications(critical_devices, low_devices, absent_summary)
+
+    # ── The page with everything that is wrong now (H-115) ─────────────
+
+    async def publish_faults(self, kwargs: Optional[Dict[str, Any]] = None) -> None:
+        """Write FAULTS_ENTITY, also when nothing is wrong: an old `updated` means that nobody
+        looked. Only reads: the messages and the roster belong to the daily check."""
+        now = datetime.now(self.timezone)
+        items, ignored = self._current_faults(await self.get_state() or {}, now)
+        await self.set_state(
+            FAULTS_ENTITY, state=str(len(items)), replace=True, check_existence=False,
+            attributes=irisone_bus.build_attributes(
+                "check_all_batteries", now, friendly_name="Fel som batterikollen ser",
+                items=items, ignored=ignored))
+
+    def _current_faults(self, states: Dict[str, Any], now: datetime) -> Tuple[List[Dict[str, str]], List[str]]:
+        """(items, names that are silent as expected), by the daily check's own rules.
+
+        No item has an empty value: AppDaemon drops None, False and 0 on the way (T-78).
+        """
+        silent, levels, ignored = [], [], []
+        for eid, entity in sorted(states.items()):
+            if eid in self.exclude_list or not entity:
+                continue
+            is_level = (entity.get("attributes") or {}).get("device_class") == "battery"
+            if not is_level and not self._is_battery_binary_sensor(eid):
+                continue
+            name = self._entity_name(entity, eid)
+            if self._is_not_reporting(entity):
+                prior = self.absent_seen.get(eid)
+                if prior is None and eid not in self.seen_healthy:
+                    continue  # it never had a value, see seen_healthy
+                since = prior.since if prior else self._parse_ha_timestamp(entity.get("last_changed"))
+                if since is None or now.timestamp() - since < SILENT_FOR_S:
+                    continue
+                if self._absence_verdict(eid, now.date())[0] == "expected":
+                    ignored.append(name)
+                else:
+                    silent.append({"kind": "battery_silent", "name": name, "since": self._iso(since)})
+                continue
+            verdict = self._battery_verdict(eid, entity, is_level)
+            if verdict:
+                levels.append({"kind": verdict[0], "name": name, "detail": verdict[1]})
+        for eid, rec in sorted(self.absent_seen.items()):
+            if eid in states or eid in self.exclude_list:
+                continue
+            if self._absence_verdict(eid, now.date())[0] == "expected":
+                ignored.append(rec.name)
+            else:
+                silent.append({"kind": "battery_gone", "name": rec.name, "since": self._iso(rec.since)})
+        levels.sort(key=lambda i: (i["kind"] != "battery_critical", i["name"]))
+        return levels + sorted(silent, key=lambda i: i["since"]), sorted(ignored)
+
+    def _battery_verdict(self, eid: str, entity: Dict[str, Any], is_level: bool) -> Optional[Tuple[str, str]]:
+        """(kind, text) for a battery that is low, None when it is fine."""
+        if not is_level:
+            if entity.get("state") != "on":
+                return None
+            return ("battery_critical" if "islow" in eid.lower() else "battery_low"), "larmar själv om lågt batteri"
+        if any(term in eid.lower() for term in NOT_A_LEVEL):
+            return None
+        try:
+            level = float(entity["state"])
+        except (TypeError, ValueError):
+            return None
+        if not level <= self.low_battery_threshold:
+            return None
+        kind = "battery_critical" if level <= self.critical_battery_threshold else "battery_low"
+        return kind, f"{level:g} %"
+
+    def _iso(self, epoch: float) -> str:
+        return datetime.fromtimestamp(epoch, tz=self.timezone).isoformat(timespec="seconds")
 
     # ── Devices that stopped reporting (O2) ────────────────────────────
 
@@ -802,8 +880,7 @@ class BatteryCheck(hass.Hass):
         uof = attributes.get("unit_of_measurement", "")
 
         # Skip non-battery level sensors (like charging_status)
-        skip_terms = ["charging_status", "recharge", "power"]
-        if any(term in entity_key.lower() for term in skip_terms):
+        if any(term in entity_key.lower() for term in NOT_A_LEVEL):
             return
 
         # The shared predicate, replacing a private two-state list that let ""

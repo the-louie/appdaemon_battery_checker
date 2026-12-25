@@ -14,6 +14,7 @@ An AppDaemon script that automatically monitors battery levels of all devices in
 - **Daily Scheduling**: Runs automatically at 18:15 daily (configurable)
 - **Cooldown Protection**: Prevents notification spam with configurable cooldown periods
 - **Action Support**: Users can dismiss notifications for 3 days via mobile app actions
+- **A list for a dashboard**: `irisone.faults_battery` has the low and silent batteries right now, written every half hour
 - **Timezone Support**: Configurable timezone for scheduling
 
 ## Supported Sensor Types
