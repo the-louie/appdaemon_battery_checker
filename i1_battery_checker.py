@@ -20,7 +20,8 @@ import pytz
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 import time
-from typing import List, Dict, Any, Optional, Tuple
+from types import MappingProxyType
+from typing import List, Dict, Any, Mapping, Optional, Tuple
 import appdaemon.plugins.hass.hassapi as hass
 
 import ha_states
@@ -41,6 +42,7 @@ ABSENT_UNAVAILABLE = "unavailable"  # still registered, not answering
 ABSENT_GONE = "gone"                # no longer in Home Assistant at all
 FAULTS_ENTITY = "irisone.faults_battery"
 FAULTS_EVERY_S = 1800
+IGNORE_DAYS = 3
 RESEND_AFTER_S = 20 * 3600  # a start sends the battery message only when none has gone out for this long
 MAX_EPOCH = 1e11  # year 5138: a saved time beyond it is damaged and can not be written as a date
 SILENT_FOR_S = 3600  # shorter than this is a restart or a hiccup, not on the page
@@ -139,6 +141,7 @@ class BatteryCheck(hass.Hass):
 
     last_sent = 0.0  # when the battery message last went out, epoch; kept in the roster file
     untold: frozenset = frozenset()  # silent batteries that nobody has been told about yet; kept there too
+    ignored: Mapping[str, float] = MappingProxyType({})  # "Ignorera 3d": message -> until when; kept there too
     _unanswered: tuple = ()  # (outcome, silent batteries in it, the time if it is the battery message)
 
     async def initialize(self) -> None:
@@ -877,8 +880,12 @@ class BatteryCheck(hass.Hass):
             self.last_sent = 0.0
         untold = raw.get("untold", [])
         self.untold = frozenset(e for e in untold if isinstance(e, str)) if isinstance(untold, list) else frozenset()
-        absent_raw, healthy_raw = (
-            part if isinstance(part, dict) else {} for part in (raw.get("absent"), raw.get("seen_healthy")))
+        absent_raw, healthy_raw, ignored = (
+            part if isinstance(part, dict) else {} for part in (
+                raw.get("absent"), raw.get("seen_healthy"), raw.get("ignored")))
+        # A time further ahead than the button can give is damaged, and would mute the app for good.
+        self.ignored = {key: until for key, until in ignored.items() if isinstance(until, (int, float))
+                        and time.time() < until < time.time() + (IGNORE_DAYS + 1) * 86400}
 
         roster: Dict[str, AbsentBattery] = {}
         for eid, rec in absent_raw.items():
@@ -917,6 +924,7 @@ class BatteryCheck(hass.Hass):
             "seen_healthy": healthy,
             "last_sent": self.last_sent,
             "untold": sorted(self.untold),
+            "ignored": dict(self.ignored),
         }
         tmp = "{}.tmp".format(self.roster_file)
         try:
@@ -1171,6 +1179,11 @@ class BatteryCheck(hass.Hass):
             _, gate_reason = policy.should_notify(policy.URGENT, in_home)
             self._report_gate(cooldown_key or "low", notify_addr, gate_reason)
 
+            if time.time() < self.ignored.get(key, 0):
+                self.log(f"{key} is ignored on the owner's request, nothing sent", level="DEBUG")
+                outcome.cooldown += 1
+                continue
+
             # Check cooldown (avoid division by zero)
             if cooldown > 0:
                 time_since_last = time.time() - self.msg_cooldown.get(key, 0)
@@ -1211,7 +1224,7 @@ class BatteryCheck(hass.Hass):
         except Exception as e:  # the counter is evidence, not a dependency
             self.log(f"[presence] could not report gate decision: {e}", level="WARNING")
 
-    def phone_action(self, event_name: str, data: Dict[str, Any], kwargs: Dict[str, Any]) -> None:
+    async def phone_action(self, event_name: str, data: Dict[str, Any], kwargs: Dict[str, Any]) -> None:
         """
         Handle notification action responses.
 
@@ -1226,9 +1239,10 @@ class BatteryCheck(hass.Hass):
 
         if action[1] == "ignore":
             try:
-                dt_now = datetime.now(self.timezone)
-                future_time = datetime(dt_now.year, dt_now.month, dt_now.day, tzinfo=self.timezone) + timedelta(days=3)
-                self.msg_cooldown[action[2]] = future_time.timestamp()
+                midnight = datetime.now(self.timezone).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+                future_time = self.timezone.localize(midnight + timedelta(days=IGNORE_DAYS))
+                self.ignored = {**self.ignored, action[2]: future_time.timestamp()}
+                self._save_roster(self.absent_seen, self.seen_healthy)
                 self.log(f"IGNORE {action[2]} until {future_time.strftime('%Y-%m-%d %H:%M')}")
             except Exception as e:
                 self.log(f"Error processing ignore action: {e}", level="ERROR")
