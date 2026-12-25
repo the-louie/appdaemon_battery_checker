@@ -39,6 +39,7 @@ ABSENT_UNAVAILABLE = "unavailable"  # still registered, not answering
 ABSENT_GONE = "gone"                # no longer in Home Assistant at all
 FAULTS_ENTITY = "irisone.faults_battery"
 FAULTS_EVERY_S = 1800
+MAX_EPOCH = 1e11  # year 5138: a saved time beyond it is damaged and can not be written as a date
 SILENT_FOR_S = 3600  # shorter than this is a restart or a hiccup, not on the page
 NOT_A_LEVEL = ("charging_status", "recharge", "power")
 STARTUP_CHECK_DELAY_S = 600  # first check after start; see initialize()
@@ -223,6 +224,10 @@ class BatteryCheck(hass.Hass):
         # question that distinguishes the two cases.
         self.seen_healthy: Dict[str, float] = {}
 
+        # Has reported since the last daily check, seen by publish_faults(): the roster's
+        # record of an earlier silence is then out of date.
+        self._spoke: set = set()
+
         # Validate configuration
         self._validate_configuration()
         self.expected_absent = self._load_expected_absent()
@@ -325,6 +330,7 @@ class BatteryCheck(hass.Hass):
         absent_summary = ""
         if self.report_absent:
             absent_summary = self._check_absent(present, not_reporting)
+            self._spoke = set()
         if self.stale_after_days > 0:
             self._check_stale(present)
 
@@ -349,19 +355,22 @@ class BatteryCheck(hass.Hass):
 
         No item has an empty value: AppDaemon drops None, False and 0 on the way (T-78).
         """
-        silent, levels, ignored = [], [], []
+        silent, levels, ignored, batteries = [], [], [], set()
         for eid, entity in sorted(states.items()):
             if eid in self.exclude_list or not entity:
                 continue
             is_level = (entity.get("attributes") or {}).get("device_class") == "battery"
             if not is_level and not self._is_battery_binary_sensor(eid):
                 continue
+            batteries.add(eid)
             name = self._entity_name(entity, eid)
             if self._is_not_reporting(entity):
-                prior = self.absent_seen.get(eid)
+                prior = None if eid in self._spoke else self.absent_seen.get(eid)
                 if prior is None and eid not in self.seen_healthy:
                     continue  # it never had a value, see seen_healthy
-                since = prior.since if prior else self._parse_ha_timestamp(entity.get("last_changed"))
+                # The roster's time is that of a daily check, Home Assistant's that of its restart.
+                times = [prior.since if prior else None, self._parse_ha_timestamp(entity.get("last_changed"))]
+                since = min((t for t in times if t is not None), default=None)
                 if since is None or now.timestamp() - since < SILENT_FOR_S:
                     continue
                 if self._absence_verdict(eid, now.date())[0] == "expected":
@@ -369,11 +378,12 @@ class BatteryCheck(hass.Hass):
                 else:
                     silent.append({"kind": "battery_silent", "name": name, "since": self._iso(since)})
                 continue
+            self._spoke.add(eid)
             verdict = self._battery_verdict(eid, entity, is_level)
             if verdict:
                 levels.append({"kind": verdict[0], "name": name, "detail": verdict[1]})
         for eid, rec in sorted(self.absent_seen.items()):
-            if eid in states or eid in self.exclude_list:
+            if eid in batteries or eid in self.exclude_list:
                 continue
             if self._absence_verdict(eid, now.date())[0] == "expected":
                 ignored.append(rec.name)
@@ -805,6 +815,8 @@ class BatteryCheck(hass.Hass):
         roster: Dict[str, AbsentBattery] = {}
         for eid, rec in absent_raw.items():
             try:
+                if not 0 <= float(rec.get("since", 0.0)) < MAX_EPOCH:
+                    raise ValueError("since is not a time")
                 roster[eid] = AbsentBattery(
                     entity_id=eid,
                     name=rec.get("name", eid),
