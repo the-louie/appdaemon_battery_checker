@@ -285,6 +285,9 @@ class BatteryCheck(hass.Hass):
         """
         self.log("Running daily battery check...")
         states = await self.get_state()
+        if not states:
+            self.log("[BAT014] Home Assistant gave no states; no battery check today", level="WARNING")
+            return
         # The gate's presence read rides on this one full-state fetch: the sync
         # notify path below cannot await get_state() in this async app.
         self._irisone = {k: v for k, v in (states or {}).items()
@@ -329,10 +332,6 @@ class BatteryCheck(hass.Hass):
 
         absent_summary = ""
         if self.report_absent:
-            # A battery that has spoken since the last check and is silent now has been
-            # healthy, although no daily check ever saw it so.
-            for eid in self._spoke:
-                self.seen_healthy.setdefault(eid, datetime.now(self.timezone).timestamp())
             absent_summary = self._check_absent(present, not_reporting)
             self._spoke = set()
         if self.stale_after_days > 0:
@@ -345,12 +344,17 @@ class BatteryCheck(hass.Hass):
 
     async def publish_faults(self, kwargs: Optional[Dict[str, Any]] = None) -> None:
         """Write FAULTS_ENTITY, also when nothing is wrong: an old `updated` means that nobody
-        looked. Only reads: the messages and the roster belong to the daily check."""
+        looked. The messages and the list of silent batteries belong to the daily check."""
         now = datetime.now(self.timezone)
         states = await self.get_state()
         if not states:
             return  # no answer is not a healthy house: the page says that the list is old
         items, ignored = self._current_faults(states, now)
+        new = self._spoke - self.seen_healthy.keys()
+        if new and self.report_absent:
+            # Saved at once: it may die, or AppDaemon restart, before the next daily check.
+            self.seen_healthy.update(dict.fromkeys(new, now.timestamp()))
+            self._save_roster(self.absent_seen, self.seen_healthy)
         await self.set_state(
             FAULTS_ENTITY, state=str(len(items)), replace=True, check_existence=False,
             attributes=irisone_bus.build_attributes(
@@ -373,7 +377,7 @@ class BatteryCheck(hass.Hass):
             name = self._entity_name(entity, eid)
             if self._is_not_reporting(entity):
                 prior = None if eid in self._spoke else self.absent_seen.get(eid)
-                if prior is None and eid not in self.seen_healthy and eid not in self._spoke:
+                if prior is None and eid not in self.seen_healthy:
                     continue  # it never had a value, see seen_healthy
                 # The roster's time is that of a daily check, Home Assistant's that of its restart.
                 times = [prior.since if prior else None, self._parse_ha_timestamp(entity.get("last_changed"))]
