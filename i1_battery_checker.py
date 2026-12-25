@@ -139,7 +139,7 @@ class BatteryCheck(hass.Hass):
 
     last_sent = 0.0  # when the battery message last went out, epoch; kept in the roster file
     untold: frozenset = frozenset()  # silent batteries that nobody has been told about yet; kept there too
-    _unanswered: tuple = ()  # (outcome, what to take back if the message wasn't delivered)
+    _unanswered: tuple = ()  # (outcome, silent batteries in it, the time if it is the battery message)
 
     async def initialize(self) -> None:
         """Initialize the battery checker application."""
@@ -300,7 +300,6 @@ class BatteryCheck(hass.Hass):
 
     async def _check_batteries(self, after_start: bool = False) -> None:
         self.log("Running daily battery check...")
-        self._unanswered = ()
         states = await self.get_state()
         if not states:
             self.log("[BAT014] Home Assistant gave no states; no battery check today", level="WARNING")
@@ -360,23 +359,31 @@ class BatteryCheck(hass.Hass):
                 RESEND_AFTER_S // 3600))
         else:
             self._send_battery_notifications(critical_devices, low_devices, absent_summary)
-        await self._take_back_undelivered()
+        await self._wait_for_answers()
 
-    async def _take_back_undelivered(self) -> None:
-        """Wait for Home Assistant's answers. call_service only starts the sending in an async app,
-        so a message that failed looked delivered, and a restart after it stayed silent."""
-        for outcome, before in self._unanswered:
+    async def _wait_for_answers(self) -> None:
+        """call_service only starts the sending in an async app, so wait for what Home Assistant says."""
+        waiting, self._unanswered = self._unanswered, ()
+        for outcome, told, at in waiting:
             for answer in await asyncio.gather(*outcome.answers, return_exceptions=True):
                 # A timeout means that Home Assistant was slow, and the message is on its way.
                 if not isinstance(answer, dict) or (
                         answer.get("success") is False and answer.get("ad_status") != "TIMEOUT"):
                     outcome.sent, outcome.failed = outcome.sent - 1, outcome.failed + 1
+            outcome.answers = []
             if not outcome.sent:
-                self.log("[BAT015] Home Assistant did not take the message; it is sent again at the next check",
-                         level="ERROR")
-                for name, value in before.items():
-                    setattr(self, name, value)
-                self._save_roster(self.absent_seen, self.seen_healthy)
+                self.log("[BAT015] Home Assistant did not take the message", level="ERROR")
+            self._count_delivered(outcome, told, at)
+
+    def _count_delivered(self, outcome: NotifyOutcome, told: frozenset, at: Optional[float]) -> None:
+        """Note who has been told and when, but never before the message is delivered: the app can be
+        stopped while it waits, and then the file must still say that nobody knows."""
+        if outcome.answers:
+            self._unanswered += ((outcome, told, at),)
+        elif outcome.sent:
+            self.untold -= told
+            self.last_sent = at or self.last_sent
+            self._save_roster(self.absent_seen, self.seen_healthy)
 
     # ── The page with everything that is wrong now (H-115) ─────────────
 
@@ -637,11 +644,7 @@ class BatteryCheck(hass.Hass):
         self.absent_seen = current
         self._save_roster(current, self.seen_healthy)
 
-        outcome = self._notify_absent(news, returned)
-        if outcome.sent and self.untold:
-            self._unanswered += ((outcome, {"untold": self.untold}),)
-            self.untold = frozenset()
-            self._save_roster(current, self.seen_healthy)
+        self._count_delivered(self._notify_absent(news, returned), self.untold, None)
         if standing or suppressed:
             return "{} sensor(er) tysta sedan tidigare{}".format(
                 len(standing),
@@ -867,15 +870,15 @@ class BatteryCheck(hass.Hass):
             )
             return {}, {}
 
-        raw = raw or {}
+        raw = raw if isinstance(raw, dict) else {}
         try:
             self.last_sent = float(raw.get("last_sent", 0.0))
         except (TypeError, ValueError, OverflowError):
             self.last_sent = 0.0
         untold = raw.get("untold", [])
         self.untold = frozenset(e for e in untold if isinstance(e, str)) if isinstance(untold, list) else frozenset()
-        absent_raw = raw.get("absent", {})
-        healthy_raw = raw.get("seen_healthy", {})
+        absent_raw, healthy_raw = (
+            part if isinstance(part, dict) else {} for part in (raw.get("absent"), raw.get("seen_healthy")))
 
         roster: Dict[str, AbsentBattery] = {}
         for eid, rec in absent_raw.items():
@@ -1084,10 +1087,7 @@ class BatteryCheck(hass.Hass):
             )
         else:
             self.log(f"Battery notification: {outcome.summary()}; {detail}")
-        if outcome.sent:
-            self._unanswered += ((outcome, {"last_sent": self.last_sent}),)
-            self.last_sent = time.time()
-            self._save_roster(self.absent_seen, self.seen_healthy)
+        self._count_delivered(outcome, frozenset(), time.time())
 
     def _notification_data(self) -> dict:
         """Build the companion-app data block for a notification.
