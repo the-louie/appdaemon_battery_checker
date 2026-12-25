@@ -329,6 +329,10 @@ class BatteryCheck(hass.Hass):
 
         absent_summary = ""
         if self.report_absent:
+            # A battery that has spoken since the last check and is silent now has been
+            # healthy, although no daily check ever saw it so.
+            for eid in self._spoke:
+                self.seen_healthy.setdefault(eid, datetime.now(self.timezone).timestamp())
             absent_summary = self._check_absent(present, not_reporting)
             self._spoke = set()
         if self.stale_after_days > 0:
@@ -343,7 +347,10 @@ class BatteryCheck(hass.Hass):
         """Write FAULTS_ENTITY, also when nothing is wrong: an old `updated` means that nobody
         looked. Only reads: the messages and the roster belong to the daily check."""
         now = datetime.now(self.timezone)
-        items, ignored = self._current_faults(await self.get_state() or {}, now)
+        states = await self.get_state()
+        if not states:
+            return  # no answer is not a healthy house: the page says that the list is old
+        items, ignored = self._current_faults(states, now)
         await self.set_state(
             FAULTS_ENTITY, state=str(len(items)), replace=True, check_existence=False,
             attributes=irisone_bus.build_attributes(
@@ -366,7 +373,7 @@ class BatteryCheck(hass.Hass):
             name = self._entity_name(entity, eid)
             if self._is_not_reporting(entity):
                 prior = None if eid in self._spoke else self.absent_seen.get(eid)
-                if prior is None and eid not in self.seen_healthy:
+                if prior is None and eid not in self.seen_healthy and eid not in self._spoke:
                     continue  # it never had a value, see seen_healthy
                 # The roster's time is that of a daily check, Home Assistant's that of its restart.
                 times = [prior.since if prior else None, self._parse_ha_timestamp(entity.get("last_changed"))]
