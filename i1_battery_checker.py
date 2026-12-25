@@ -872,6 +872,9 @@ class BatteryCheck(hass.Hass):
         """
         if not entity_key.startswith("binary_sensor."):
             return False
+        # Predbat's "has learned the (dis)charge rate" is on when all is well.
+        if "charge_rate" in entity_key.lower():
+            return False
 
         battery_terms = ["battery", "batt", "islow", "low_battery"]
         return any(term in entity_key.lower() for term in battery_terms)
