@@ -53,12 +53,12 @@ check_all_batteries:
   class: BatteryCheck
 
   exclude:
-    - sensor.louies_iphone_2028
+    - sensor.anna_phone_battery
     - sensor.some_other_sensor
 
   persons:
-    - name: louie
-      notify: mobile_app_iphone_28
+    - name: anna
+      notify: mobile_app_phone_a
       cooldown: 120
 ```
 
@@ -136,10 +136,10 @@ outside the app directory so a redeploy does not wipe it and re-announce every
 standing absence as news.
 
 A first run with no roster is **quiet by design**: it learns which entities
-report and alerts from the second run on. To start with real history instead,
-copy `battery_roster.seed.json` — measured 2026-09-04, with `since` timestamps
-taken from ZHA's own `last_seen`, so the ages in `[BAT002]` are true — to that
-path before the first run.
+report and alerts from the second run on. To start with a history instead,
+fill in `battery_roster.seed.json` (it holds made-up examples; take the `since`
+timestamps from ZHA's own `last_seen`, so the ages in `[BAT002]` are true) and
+copy it to that path before the first run.
 
 ### One AppDaemon setting these log lines depend on
 

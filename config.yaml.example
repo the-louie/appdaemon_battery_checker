@@ -6,12 +6,12 @@ check_all_batteries:
   class: BatteryCheck
 
   exclude:
-    - sensor.louies_iphone_2028
+    - sensor.anna_phone_battery
 
   # List of persons to notify about low battery conditions
   persons:
-    - name: louie                    # Person's name (for reference)
-      notify: mobile_app_iphone_28  # Notification service to use (e.g., mobile_app, telegram, etc.)
+    - name: anna                     # Person's name (for reference)
+      notify: mobile_app_phone_a  # Notification service to use (e.g., mobile_app, telegram, etc.)
       cooldown: 120                   # Cooldown period in seconds between notifications (prevents spam)
 
   # Optional: Override default battery thresholds
@@ -49,9 +49,9 @@ check_all_batteries:
   # re-announced as if it were new.
   #
   # First run with no roster is quiet by design -- it learns which entities
-  # report, and alerts from the second run on. To start with real history
-  # instead, copy battery_roster.seed.json (measured 2026-09-04) to this path
-  # before the first run.
+  # report, and alerts from the second run on. To start with a history
+  # instead, fill in battery_roster.seed.json (made-up examples) and copy it to
+  # this path before the first run.
   roster_file: /conf/battery_roster.json
 
   # Devices allowed to be silent, with a reason and a review date. Both are
