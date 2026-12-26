@@ -26,6 +26,7 @@ import appdaemon.plugins.hass.hassapi as hass
 
 import ha_states
 import irisone_bus
+import message_gate
 import notification_policy as policy
 
 # Set timezone for the application
@@ -1248,6 +1249,13 @@ class BatteryCheck(hass.Hass):
                     self.log(f"Cooldown activated for {key}, last msg sent {time_since_last:.0f}s ago", level="DEBUG")
                     outcome.cooldown += 1
                     continue
+
+            # No battery needs anybody this minute: it goes in the daily message (H-170).
+            if not message_gate.passes(self, message_gate.DAILY, "Batterier", cooldown_key or "low",
+                                       notify_addr, message):
+                self.msg_cooldown[key] = time.time()
+                outcome.sent += 1
+                continue
 
             # Send notification
             try:
