@@ -104,7 +104,8 @@ class NotifyOutcome:
         return self.sent == 0 and not self.held_quiet_hours
 
     def summary(self) -> str:
-        bits = [f"{self.sent - self.kept} sent"]
+        # In an async app Home Assistant's answers come after the summary is logged.
+        bits = [f"{self.sent - self.kept} {'handed to Home Assistant' if self.answers else 'sent'}"]
         for n, label in ((self.kept, "in the daily message"),
                          (self.cooldown, "in cooldown"),
                          (self.no_address, "no address"),
