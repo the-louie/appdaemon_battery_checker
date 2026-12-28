@@ -1253,7 +1253,7 @@ class BatteryCheck(hass.Hass):
             # No battery needs anybody this minute: it goes in the daily message (H-170), and
             # is sent only when nobody delivers one. A short wait: this app shares its event loop.
             try:
-                _, answer = message_gate.deliver(self, message_gate.DAILY, "Batterier", cooldown_key or "low",
+                how, answer = message_gate.deliver(self, message_gate.DAILY, "Batterier", cooldown_key or "low",
                                                  notify_addr, message, wait=0.2,
                                                  call=lambda addr=notify_addr, key=key: self.call_service(
                     f"notify/{addr}",
@@ -1270,7 +1270,8 @@ class BatteryCheck(hass.Hass):
                 if inspect.isawaitable(answer):
                     outcome.answers.append(answer)
                 self.msg_cooldown[key] = time.time()
-                self.log(f"Notification sent to {notify_addr}", level="INFO")
+                self.log(f"Notification sent to {notify_addr}" if how == message_gate.OUT_SENT
+                         else f"Notification to {notify_addr}: {how}, see the [GATE] line", level="INFO")
                 outcome.sent += 1
             except Exception as e:
                 self.log(f"Failed to send notification to {notify_addr}: {e}", level="ERROR")
