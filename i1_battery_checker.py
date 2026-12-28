@@ -91,11 +91,12 @@ class NotifyOutcome:
     """
 
     sent: int = 0
+    kept: int = 0  # of those, the ones that stand in the daily message
     held_quiet_hours: bool = False
     cooldown: int = 0
     no_address: int = 0
     failed: int = 0
-    answers: List[Any] = field(default_factory=list)  # Home Assistant's answers, not here yet
+    answers: List[Any] = field(default_factory=list)  # (phone, answer): Home Assistant's answers, not here yet
 
     @property
     def reached_nobody(self) -> bool:
@@ -103,8 +104,9 @@ class NotifyOutcome:
         return self.sent == 0 and not self.held_quiet_hours
 
     def summary(self) -> str:
-        bits = [f"{self.sent} sent"]
-        for n, label in ((self.cooldown, "in cooldown"),
+        bits = [f"{self.sent - self.kept} sent"]
+        for n, label in ((self.kept, "in the daily message"),
+                         (self.cooldown, "in cooldown"),
                          (self.no_address, "no address"),
                          (self.failed, "failed")):
             if n:
@@ -398,11 +400,13 @@ class BatteryCheck(hass.Hass):
         """call_service only starts the sending in an async app, so wait for what Home Assistant says."""
         waiting, self._unanswered = self._unanswered, ()
         for outcome, told, at in waiting:
-            for answer in await asyncio.gather(*outcome.answers, return_exceptions=True):
+            answers = await asyncio.gather(*(a for _, a in outcome.answers), return_exceptions=True)
+            for (target, _), answer in zip(outcome.answers, answers, strict=True):
                 # A timeout means that Home Assistant was slow, and the message is on its way.
                 if not isinstance(answer, dict) or (
                         answer.get("success") is False and answer.get("ad_status") != "TIMEOUT"):
                     outcome.sent, outcome.failed = outcome.sent - 1, outcome.failed + 1
+                    self.log(f"Home Assistant did not take the message to {target}", level="WARNING")
             outcome.answers = []
             if not outcome.sent:
                 self.log("[BAT015] Home Assistant did not take the message", level="ERROR")
@@ -1268,11 +1272,13 @@ class BatteryCheck(hass.Hass):
                     }
                 ))
                 if inspect.isawaitable(answer):
-                    outcome.answers.append(answer)
+                    outcome.answers.append((notify_addr, answer))
                 self.msg_cooldown[key] = time.time()
-                self.log(f"Notification sent to {notify_addr}" if how == message_gate.OUT_SENT
+                # In this async app the answer comes later, see _wait_for_answers: a refusal is logged there.
+                self.log(f"Notification handed to Home Assistant for {notify_addr}" if how == message_gate.OUT_SENT
                          else f"Notification to {notify_addr}: {how}, see the [GATE] line", level="INFO")
                 outcome.sent += 1
+                outcome.kept += how == message_gate.OUT_KEPT
             except Exception as e:
                 self.log(f"Failed to send notification to {notify_addr}: {e}", level="ERROR")
                 outcome.failed += 1
